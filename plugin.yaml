@@ -1,0 +1,18 @@
+name: prime-importer
+label: Prime Importer
+kind: standalone
+version: "0.1.0"
+author: Kayyleb
+license: MIT
+homepage: https://github.com/Kayyleb/hermes-prime-importer
+description: >
+  `hermes import-prime`: local, read-only, preview-first migration and incremental digest-based
+  sync of Markdown skills, Continual Harness state, and historical session memories from Prime
+  Agent (~/.prime/agent and project folders) into the active Hermes profile. Strictly offline,
+  zero third-party Python dependencies, and excludes all credential files and secret values.
+requires_hermes: ">=0.21.6"
+python_dependencies: []
+provides_tools: []
+provides_hooks: []
+provides_middleware: []
+requires_env: []
