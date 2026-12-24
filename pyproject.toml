@@ -1,0 +1,14 @@
+[project]
+name = "hermes-prime-importer"
+version = "0.1.0"
+description = "hermes import-prime: local, read-only, preview-first migration and incremental digest-based sync from Prime Agent into Hermes Agent"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Kayyleb" }]
+requires-python = ">=3.11"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Kayyleb/hermes-prime-importer"
+Repository = "https://github.com/Kayyleb/hermes-prime-importer"
+Issues = "https://github.com/Kayyleb/hermes-prime-importer/issues"
