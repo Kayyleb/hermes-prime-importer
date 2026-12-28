@@ -24,6 +24,7 @@ class SyncAndRestoreTests(unittest.TestCase):
             "yes": True,
             "overwrite": False,
             "sync": False,
+            "show_content": False,
             "include_disabled": False,
             "include_python_skills": False,
             "no_backup": False,

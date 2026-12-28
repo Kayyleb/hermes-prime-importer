@@ -1,6 +1,6 @@
 [project]
 name = "hermes-prime-importer"
-version = "0.1.0"
+version = "0.2.0"
 description = "hermes import-prime: local, read-only, preview-first migration and incremental digest-based sync from Prime Agent into Hermes Agent"
 readme = "README.md"
 license = { text = "MIT" }

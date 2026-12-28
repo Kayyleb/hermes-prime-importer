@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tarfile
-import io
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,13 +34,23 @@ class SecurityRedactionTests(unittest.TestCase):
         self.assertIn("Keep this normal note.", sanitized)
 
     def test_credential_files_excluded_and_symlink_escape_rejected(self) -> None:
-        from prime_importer.security import is_credential_file, safe_relative_path, validate_tar_member_path
+        from prime_importer.security import (
+            UnsafePathError,
+            is_credential_file,
+            read_regular_bytes,
+            unsafe_reason,
+            validate_backup_member,
+        )
 
         self.assertTrue(is_credential_file(Path("/tmp/auth.json")))
         self.assertTrue(is_credential_file(Path("/tmp/models.json")))
         self.assertTrue(is_credential_file(Path("/tmp/.env")))
         self.assertTrue(is_credential_file(Path("/tmp/.env.production")))
-        self.assertFalse(is_credential_file(Path("/tmp/SKILL.md")))
+        self.assertTrue(is_credential_file(Path("/tmp/Auth.JSON")))
+        self.assertTrue(is_credential_file(Path("/tmp/auth.json.bak.1")))
+        self.assertTrue(is_credential_file(Path("/tmp/.env~")))
+        for name in ("SKILL.md", ".env.example", "models.json.md", "author.json", "tokens.md"):
+            self.assertFalse(is_credential_file(Path("/tmp") / name), name)
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "skill"
@@ -51,12 +60,13 @@ class SecurityRedactionTests(unittest.TestCase):
             link = root / "leak.txt"
             link.symlink_to(outside)
 
-            self.assertIsNone(safe_relative_path(link, root))
+            self.assertIsNotNone(unsafe_reason(link, root))
+            with self.assertRaises(UnsafePathError):
+                read_regular_bytes(link)
 
-            with self.assertRaises(ValueError):
-                validate_tar_member_path("../../etc/passwd", root)
-            with self.assertRaises(ValueError):
-                validate_tar_member_path("/etc/passwd", root)
+        for name in ("../../etc/passwd", "/etc/passwd"):
+            with self.assertRaises(UnsafePathError):
+                validate_backup_member(name)
 
     def test_restore_rejects_tar_symlink_member(self) -> None:
         from prime_importer.storage import restore_backup

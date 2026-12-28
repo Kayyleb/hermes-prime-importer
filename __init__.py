@@ -24,7 +24,9 @@ def _setup_cli(parser) -> None:
 def _handle_cli(args) -> None:
     from .cli import handle_cli
 
-    handle_cli(args)
+    exit_code = handle_cli(args)
+    if exit_code:
+        raise SystemExit(exit_code)
 
 
 def register(ctx) -> None:

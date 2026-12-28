@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Iterable
 
 from ..models import MemoryEntry, UnsupportedItem
-from ..security import sanitize_memory_text
+from ..security import read_regular_text, sanitize_label, sanitize_memory_text
 
 
 def _entry_hash(text: str) -> str:
@@ -47,7 +47,7 @@ def _parse_harness_file(
     refinement_count = 0
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+        data = json.loads(read_regular_text(path))
     except (OSError, ValueError):
         return entries_out, unsupported_out, redacted_total, refinement_count
     if not isinstance(data, dict):
@@ -99,7 +99,7 @@ def _parse_harness_file(
                 if not content:
                     continue
 
-                clean_title, rc1 = sanitize_memory_text(title)
+                clean_title, rc1 = sanitize_memory_text(" ".join(title.split()))
                 clean_content, rc2 = sanitize_memory_text(content)
                 redacted_total += rc1 + rc2
                 if not clean_content:
@@ -107,7 +107,7 @@ def _parse_harness_file(
 
                 prefix = f"[{kind}] {clean_title}: " if clean_title else f"[{kind}] "
                 if session_id and entry_scope == "local":
-                    prefix = f"[session:{session_id[:12]}] " + prefix
+                    prefix = f"[session:{sanitize_label(session_id)[:12]}] " + prefix
                 rendered = f"{prefix}{clean_content}".strip()
                 target = _classify_target(kind, clean_title, clean_content, path_hint)
                 base_score = 0.95 if (kind == "memory" and entry_scope == "global") else (0.85 if entry_scope == "global" else 0.72)
@@ -168,8 +168,8 @@ def _parse_refinement_jsonl(
     redacted_total = 0
     count = 0
     try:
-        lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
-    except OSError:
+        lines = read_regular_text(path).splitlines()
+    except (OSError, ValueError):
         return entries_out, redacted_total, count
 
     for line in lines:
@@ -197,7 +197,7 @@ def _parse_refinement_jsonl(
                 content = str(after.get("content") or edit.get("content") or "").strip()
                 if not content:
                     continue
-                clean_title, rc1 = sanitize_memory_text(title)
+                clean_title, rc1 = sanitize_memory_text(" ".join(title.split()))
                 clean_content, rc2 = sanitize_memory_text(content)
                 redacted_total += rc1 + rc2
                 if not clean_content:

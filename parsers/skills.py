@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
-import re
+import stat
 from pathlib import Path
 from typing import Iterable, Optional
 
-from ..models import SkillPlan
-from ..security import is_credential_file, is_within_root, safe_relative_path, safe_skill_name
+from ..mapper import digest_files
+from ..models import SkillPlan, StagedFile
+from ..security import read_regular_bytes, read_regular_text, safe_skill_name, unsafe_reason
 from .frontmatter import parse_frontmatter, render_frontmatter
 
 HERMES_DESC_INDEX_LIMIT = 60
@@ -40,19 +40,6 @@ _IGNORE_DIR_NAMES = frozenset({
 })
 
 
-def _skill_tree_digest(files: Iterable[Path], root: Path) -> str:
-    h = hashlib.sha256()
-    for file_path in sorted(files):
-        rel = safe_relative_path(file_path, root)
-        label = rel.as_posix() if rel else file_path.name
-        try:
-            content_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
-        except OSError:
-            content_hash = "unreadable"
-        h.update(f"{label}\0{content_hash}\0".encode("utf-8", "replace"))
-    return h.hexdigest()
-
-
 def _detect_python_backed(skill_dir: Optional[Path], name: str, raw_content: str) -> tuple[bool, list[str]]:
     """Mirror Prime Agent's `detect_python_skill` + kernel bootstrap marker checks."""
     markers: list[str] = []
@@ -68,11 +55,11 @@ def _detect_python_backed(skill_dir: Optional[Path], name: str, raw_content: str
         for py_file in sorted(skill_dir.rglob("*.py")):
             if any(part in _IGNORE_DIR_NAMES for part in py_file.parts):
                 continue
-            if not is_within_root(py_file, skill_dir):
+            if unsafe_reason(py_file, skill_dir) is not None:
                 continue
             try:
-                text = py_file.read_text(encoding="utf-8-sig", errors="replace")
-            except OSError:
+                text = read_regular_text(py_file)
+            except (OSError, ValueError):
                 continue
             for marker in _PYTHON_KERNEL_MARKERS:
                 if marker in text:
@@ -91,22 +78,36 @@ def _detect_python_backed(skill_dir: Optional[Path], name: str, raw_content: str
     return is_python, deduped
 
 
-def _collect_supporting_files(skill_dir: Path) -> list[Path]:
-    files: list[Path] = []
+def _stage_supporting_files(skill_dir: Path) -> tuple[list[StagedFile], list[str]]:
+    """Hash every file that would be copied with the skill; describe the ones that are refused."""
+    files: list[StagedFile] = []
+    refused: list[str] = []
     for dirpath, dirnames, filenames in os.walk(skill_dir, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORE_DIR_NAMES and not d.startswith("."))
         folder = Path(dirpath)
+        kept = sorted(d for d in dirnames if d not in _IGNORE_DIR_NAMES and not d.startswith("."))
+        dirnames[:] = []
+        for name in kept:
+            reason = unsafe_reason(folder / name, skill_dir)
+            if reason is None:
+                dirnames.append(name)
+            else:
+                refused.append(f"{(folder / name).relative_to(skill_dir).as_posix()} ({reason})")
         for fname in sorted(filenames):
             candidate = folder / fname
             if candidate.name == "SKILL.md" and folder == skill_dir:
                 continue
-            if is_credential_file(candidate):
-                continue
-            if not is_within_root(candidate, skill_dir):
-                continue
-            if candidate.is_file():
-                files.append(candidate)
-    return files
+            rel = candidate.relative_to(skill_dir).as_posix()
+            reason = unsafe_reason(candidate, skill_dir)
+            if reason is None:
+                try:
+                    data = read_regular_bytes(candidate)
+                    mode = stat.S_IMODE(candidate.lstat().st_mode) & 0o755
+                    files.append(StagedFile.from_bytes(rel, data, mode=mode, source=candidate))
+                    continue
+                except (OSError, ValueError):
+                    reason = "unreadable"
+            refused.append(f"{rel} ({reason})")
+    return files, refused
 
 
 def _build_skill_plan(
@@ -118,11 +119,9 @@ def _build_skill_plan(
     include_disabled: bool,
     include_python_skills: bool,
 ) -> Optional[SkillPlan]:
-    if is_credential_file(skill_file) or not skill_file.is_file():
-        return None
     try:
-        raw_content = skill_file.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
+        raw_content = read_regular_text(skill_file)
+    except (OSError, ValueError):
         return None
 
     fm, body, has_fm = parse_frontmatter(raw_content)
@@ -171,11 +170,12 @@ def _build_skill_plan(
         )
 
     is_python, python_markers = _detect_python_backed(skill_dir, raw_name, raw_content)
-    supporting = _collect_supporting_files(skill_dir) if skill_dir is not None else []
-    digest = _skill_tree_digest(
-        [skill_file, *supporting],
-        skill_dir if skill_dir is not None else skill_file.parent,
-    )
+    staged = [StagedFile.from_bytes("SKILL.md", raw_content.encode("utf-8"), content=raw_content.encode("utf-8"))]
+    if skill_dir is not None:
+        supporting, refused = _stage_supporting_files(skill_dir)
+        staged.extend(supporting)
+        warnings.extend(f"not copied: {item}" for item in refused)
+    digest = digest_files({f.path: f.sha256 for f in staged})
     dest_dir = dest_skills_root / safe_name
 
     action = "create"
@@ -212,7 +212,7 @@ def _build_skill_plan(
         frontmatter_warnings=warnings,
         raw_content=raw_content,
         body=body,
-        supporting_files=supporting,
+        staged_files=staged,
         digest=digest,
         action=action,
         status=status,
@@ -233,12 +233,18 @@ def parse_skills(
     seen_real_files: set[Path] = set()
     seen_names: dict[str, Path] = {}
 
+    def usable(path: Path, root: Path) -> bool:
+        reason = unsafe_reason(path, root) if os.path.lexists(path) else None
+        if reason is not None:
+            warnings.append(f"skipped {path}: {reason}")
+        return reason is None
+
     for scope, root_dir in skill_dirs:
         if not root_dir.is_dir():
             continue
         # Check direct *.md files at root_dir (when root_dir itself is not a single skill)
         root_skill_md = root_dir / "SKILL.md"
-        if root_skill_md.is_file() and is_within_root(root_skill_md, root_dir):
+        if usable(root_skill_md, root_dir) and root_skill_md.is_file():
             real = root_skill_md.resolve(strict=False)
             if real not in seen_real_files:
                 seen_real_files.add(real)
@@ -259,11 +265,13 @@ def parse_skills(
         for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
             folder = Path(dirpath)
             dirnames[:] = sorted(
-                d for d in dirnames if d not in _IGNORE_DIR_NAMES and not d.startswith(".")
+                d
+                for d in dirnames
+                if d not in _IGNORE_DIR_NAMES and not d.startswith(".") and usable(folder / d, root_dir)
             )
             if folder != root_dir and "SKILL.md" in filenames:
                 skill_md = folder / "SKILL.md"
-                if is_within_root(skill_md, root_dir):
+                if usable(skill_md, root_dir):
                     real = skill_md.resolve(strict=False)
                     if real not in seen_real_files:
                         seen_real_files.add(real)
@@ -291,7 +299,7 @@ def parse_skills(
                     if not fname.endswith(".md") or fname == "SKILL.md":
                         continue
                     md_path = folder / fname
-                    if not is_within_root(md_path, root_dir):
+                    if not usable(md_path, root_dir):
                         continue
                     real = md_path.resolve(strict=False)
                     if real in seen_real_files:

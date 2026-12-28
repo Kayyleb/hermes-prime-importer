@@ -2,6 +2,29 @@
 
 All notable changes to `hermes-prime-importer` are documented in this file.
 
+## [0.2.0] - 2026-12-27
+
+Security changes from the Hermes plugin catalog review.
+
+### Changed
+- **`--sync` no longer writes on its own.** It shows a preview with a diff of every staged skill file and the full text of every staged memory, then needs the prompt or `--yes`. Scheduled runs must pass `--yes`.
+- `--restore` previews each file and needs the same approval. It accepts only `memories/MEMORY.md`, `memories/USER.md` and files below `skills/prime-imports/`. Any other member, link, special file, duplicate, credential filename or content mismatch refuses the whole archive before anything is written. Backups from 0.1.0 still restore; other files they hold from `memories/` are ignored.
+- Symlinks, hard links and Windows junctions below the source, project and Hermes directories are refused before they are opened, and listed in the report. A linked `MEMORY.md`, `USER.md`, `skills/prime-imports` or plugin storage folder stops the command.
+- Only previewed content is applied. A skill or memory file that changes after the preview is not written.
+- Confirmation prompts default to "no", so Ctrl-C no longer counts as approval.
+- A run that has changes to make but nobody to approve them exits with status 1. `--json` never prompts. Failures now set the exit status under `hermes`.
+- A destination skill that holds a link or credential file is reported as a conflict and never replaced, even with `--overwrite`.
+
+### Added
+- `--show-content` shows the same diffs for an import or a restore.
+- A warning when a skill contains secret-like values. They are masked in the output, but skills are copied as written.
+
+### Fixed
+- Backups, overflow archives and `import-sync.json` are readable by their owner only, and backups no longer record the account name.
+- Secrets in names, titles, labels, paths and URLs are redacted in reports, imported memories and overflow archives. The home directory is shown as `~`.
+- Copies of credential files such as `auth.json.bak` and `.env~` are excluded, as are `.netrc`, `.npmrc`, `.pypirc`, `.pgpass`, `.git-credentials`, `oauth_creds.json` and SSH private keys.
+- `--dry-run` no longer creates the plugin storage folder.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added
