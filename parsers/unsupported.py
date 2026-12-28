@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..models import UnsupportedItem
-from ..security import is_secret_key_name, redact_secrets
+from ..security import is_secret_key_name, read_regular_text, redact_secrets, unsafe_reason
 
 
 def _summarize_mcp_server(name: str, cfg: dict[str, Any]) -> str:
@@ -51,7 +51,7 @@ def scan_unsupported_artifacts(
 
     for scope, settings_path in settings_files:
         try:
-            data = json.loads(settings_path.read_text(encoding="utf-8-sig", errors="replace"))
+            data = json.loads(read_regular_text(settings_path))
         except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
@@ -113,7 +113,7 @@ def scan_unsupported_artifacts(
 
     if agent_dir is not None and agent_dir.is_dir():
         ext_dir = agent_dir / "extensions"
-        if ext_dir.is_dir():
+        if unsafe_reason(ext_dir, agent_dir) is None and ext_dir.is_dir():
             for child in sorted(ext_dir.iterdir()):
                 if child.suffix == ".ts" or child.is_dir():
                     items.append(
@@ -139,7 +139,7 @@ def scan_unsupported_artifacts(
 
     for cron_path in cron_files:
         try:
-            data = json.loads(cron_path.read_text(encoding="utf-8-sig", errors="replace"))
+            data = json.loads(read_regular_text(cron_path))
         except (OSError, ValueError):
             continue
         jobs = data.get("jobs") if isinstance(data, dict) else None

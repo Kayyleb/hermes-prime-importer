@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from ..models import MemoryEntry, UnsupportedItem
-from ..security import sanitize_memory_text
+from ..security import open_regular_text, sanitize_label, sanitize_memory_text
 
 _USER_PROFILE_CUE_RE = re.compile(
     r"\b(?:my name is|call me|i prefer|i always|i use|i'm a|i am a|my timezone|please always respond)\b",
@@ -47,7 +47,7 @@ def _parse_single_session(generation: str, path: Path) -> tuple[list[MemoryEntry
     redacted_total = 0
     meta: dict[str, Any] = {
         "generation": generation,
-        "session_id": path.stem,
+        "session_id": sanitize_label(path.stem),
         "cwd": "",
         "name": "",
         "rlm_depth": 0,
@@ -58,7 +58,7 @@ def _parse_single_session(generation: str, path: Path) -> tuple[list[MemoryEntry
     rlm_spawn_seen = False
 
     try:
-        with path.open("r", encoding="utf-8-sig", errors="replace") as handle:
+        with open_regular_text(path) as handle:
             for raw_line in handle:
                 stripped = raw_line.strip()
                 if not stripped:
@@ -75,7 +75,7 @@ def _parse_single_session(generation: str, path: Path) -> tuple[list[MemoryEntry
                 ts = str(row.get("timestamp") or "")
 
                 if rtype == "session":
-                    meta["session_id"] = str(row.get("id") or meta["session_id"])
+                    meta["session_id"] = sanitize_label(str(row.get("id") or meta["session_id"]))
                     meta["cwd"] = str(row.get("cwd") or "")
                     meta["parent_session"] = str(row.get("parentSession") or "")
                     if isinstance(row.get("rlmDepth"), int):
@@ -84,7 +84,7 @@ def _parse_single_session(generation: str, path: Path) -> tuple[list[MemoryEntry
 
                 if rtype == "session_info":
                     if row.get("name"):
-                        meta["name"] = str(row["name"]).strip()
+                        meta["name"] = sanitize_label(str(row["name"]))
                     continue
 
                 # Strictly ignore raw tool output / execution heartbeat noise.
@@ -293,7 +293,7 @@ def _parse_single_session(generation: str, path: Path) -> tuple[list[MemoryEntry
                                 tags=["session", "user_statement"],
                             )
                         )
-    except OSError:
+    except (OSError, ValueError):
         return entries, unsupported, redacted_total, meta
 
     if rlm_spawn_seen:

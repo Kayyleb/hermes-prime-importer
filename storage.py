@@ -6,13 +6,15 @@ import hashlib
 import io
 import json
 import os
-import re
 import shutil
+import stat
 import tarfile
 import tempfile
 import time
+import zlib
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, BinaryIO, Optional, Sequence
 
 from .discovery import DiscoveryResult
 from .mapper import (
@@ -21,11 +23,22 @@ from .mapper import (
     ENTRY_DELIMITER,
     skill_tree_digest,
 )
-from .models import MemoryEntry, MemoryMergePlan, SkillPlan
-from .security import is_credential_file, is_within_root, safe_relative_path, validate_tar_member_path
+from .models import MemoryEntry, MemoryMergePlan, SkillPlan, StalePlanError
+from .security import (
+    BACKUP_MEMORY_MEMBERS,
+    UnsafePathError,
+    ensure_unlinked,
+    open_regular,
+    read_regular_bytes,
+    read_regular_text,
+    redact_metadata,
+    unsafe_reason,
+    validate_backup_member,
+)
 
 PLUGIN_NAME = "prime-importer"
 SYNC_MANIFEST_NAME = "import-sync.json"
+BACKUP_MARKER = ".prime-importer-backup.json"
 
 
 def resolve_hermes_home(override: Optional[Path] = None) -> Path:
@@ -59,19 +72,35 @@ def display_hermes_home_label(hermes_home: Path) -> str:
 
 
 def resolve_plugin_data_dir(hermes_home: Path, *, create: bool = True) -> Path:
-    """Return `<HERMES_HOME>/plugin-data/prime-importer` via `plugins.plugin_storage` when active."""
+    """Return `<HERMES_HOME>/plugin-data/prime-importer`, created via `plugins.plugin_storage` when active."""
+    data_dir = hermes_home / "plugin-data" / PLUGIN_NAME
+    ensure_unlinked(data_dir, hermes_home)
+    if not create:
+        return data_dir
     try:
         from hermes_constants import get_hermes_home
         from plugins.plugin_storage import plugin_data_dir
 
         if Path(get_hermes_home()).resolve(strict=False) == hermes_home.resolve(strict=False):
-            return Path(plugin_data_dir(PLUGIN_NAME))
+            plugin_data_dir(PLUGIN_NAME)
     except Exception:
         pass
-    data_dir = hermes_home / "plugin-data" / PLUGIN_NAME
-    if create:
-        data_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
+
+
+def check_destinations(hermes_home: Path) -> None:
+    """Refuse a profile whose importer-owned paths are links, before any of them is read."""
+    data_dir = hermes_home / "plugin-data" / PLUGIN_NAME
+    for path in (
+        hermes_home / "memories" / "MEMORY.md",
+        hermes_home / "memories" / "USER.md",
+        hermes_home / "skills" / "prime-imports",
+        data_dir / "backups",
+        data_dir / "archives",
+        data_dir / SYNC_MANIFEST_NAME,
+    ):
+        ensure_unlinked(path, hermes_home)
 
 
 def _umask() -> int:
@@ -80,22 +109,26 @@ def _umask() -> int:
     return current
 
 
-def atomic_write_text(path: Path, content: str) -> None:
-    """Write *content* atomically via temp file + fsync + replace."""
-    target = Path(os.path.realpath(path))
-    target.parent.mkdir(parents=True, exist_ok=True)
+def atomic_write(path: Path, data: bytes, *, root: Path, mode: Optional[int] = None) -> None:
+    """Replace *path* atomically (temp file + fsync + rename) without following a link below *root*.
+
+    *mode* defaults to the current mode of the file, or the umask default for a new one.
+    """
+    ensure_unlinked(path, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(path.lstat().st_mode)
+        except FileNotFoundError:
+            mode = 0o666 & ~_umask()
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".tmp_")
     try:
-        mode = target.stat().st_mode & 0o777
-    except FileNotFoundError:
-        mode = 0o666 & ~_umask()
-    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".tmp_")
-    try:
-        os.chmod(tmp_name, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, target)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise
@@ -104,12 +137,9 @@ def atomic_write_text(path: Path, content: str) -> None:
 def read_memory_limits(hermes_home: Path) -> tuple[int, int]:
     """Read `(memory_char_limit, user_char_limit)` from target profile's config.yaml."""
     cfg_path = hermes_home / "config.yaml"
-    if not cfg_path.is_file():
-        return DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT
-    raw = ""
     try:
-        raw = cfg_path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
+        raw = read_regular_text(cfg_path, hermes_home)
+    except (OSError, ValueError):
         return DEFAULT_MEMORY_CHAR_LIMIT, DEFAULT_USER_CHAR_LIMIT
 
     parsed: Any = None
@@ -161,11 +191,9 @@ def _coerce_limit(value: Any, default: int) -> int:
 
 def read_memory_entries(path: Path) -> list[str]:
     """Read an existing Hermes `MEMORY.md` or `USER.md` split on `ENTRY_DELIMITER`."""
-    if not path.is_file():
-        return []
     try:
-        raw = path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
+        raw = read_regular_text(path, path.parent.parent)
+    except FileNotFoundError:
         return []
     normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
     return [part.strip() for part in normalized.split(ENTRY_DELIMITER) if part.strip()]
@@ -176,19 +204,28 @@ def apply_memory_merge(plan: MemoryMergePlan) -> None:
     if not plan.added_entries:
         return
     existing = read_memory_entries(plan.destination)
+    if existing != plan.existing_entries:
+        raise StalePlanError(f"{plan.destination.name} changed since the preview; run the command again")
     combined = existing + [entry.content for entry in plan.added_entries]
     payload = ENTRY_DELIMITER.join(combined) + "\n"
-    atomic_write_text(plan.destination, payload)
+    atomic_write(plan.destination, payload.encode("utf-8"), root=plan.destination.parent.parent)
 
 
-def _unique_timestamped_path(directory: Path, prefix: str, suffix: str) -> Path:
+def _create_private_file(data_dir: Path, folder: str, prefix: str, suffix: str) -> tuple[BinaryIO, Path]:
+    """Create a new owner-only file in an owner-only folder; never reuses or follows an existing path."""
+    directory = data_dir / folder
+    ensure_unlinked(directory, data_dir)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)  # tightens a folder that version 0.1.0 created
     ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    candidate = directory / f"{prefix}-{ts}{suffix}"
-    counter = 1
-    while candidate.exists():
-        candidate = directory / f"{prefix}-{ts}-{counter}{suffix}"
-        counter += 1
-    return candidate
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    counter = 0
+    while True:
+        path = directory / f"{prefix}-{ts}{f'-{counter}' if counter else ''}{suffix}"
+        try:
+            return os.fdopen(os.open(path, flags, 0o600), "wb"), path
+        except FileExistsError:
+            counter += 1
 
 
 def write_overflow_archive(
@@ -199,9 +236,6 @@ def write_overflow_archive(
     """Write overflow memory/user entries into `plugin_data_dir/archives/` so nothing is lost."""
     if not overflow_memory and not overflow_user:
         return None
-    archives_dir = data_dir / "archives"
-    archives_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = _unique_timestamped_path(archives_dir, "prime-overflow", ".md")
     lines = [
         "# Prime Agent Memory Overflow Archive",
         "",
@@ -213,137 +247,211 @@ def write_overflow_archive(
         lines.append("## Overflow User Profile Facts (`USER.md`)")
         lines.append("")
         for entry in overflow_user:
-            lines.append(f"- **[{entry.source_kind}]** (score={entry.score:.2f}, source=`{entry.source_path}`)")
-            lines.append(f"  {entry.content}")
+            lines.extend(_overflow_lines(entry))
         lines.append("")
     if overflow_memory:
         lines.append("## Overflow Agent & Project Notes (`MEMORY.md`)")
         lines.append("")
         for entry in overflow_memory:
-            lines.append(f"- **[{entry.source_kind}]** (score={entry.score:.2f}, source=`{entry.source_path}`)")
-            lines.append(f"  {entry.content}")
+            lines.extend(_overflow_lines(entry))
         lines.append("")
-    atomic_write_text(archive_path, "\n".join(lines))
+    handle, archive_path = _create_private_file(data_dir, "archives", "prime-overflow", ".md")
+    try:
+        with handle:
+            handle.write("\n".join(lines).encode("utf-8"))
+    except BaseException:
+        archive_path.unlink(missing_ok=True)
+        raise
     return archive_path
+
+
+def _overflow_lines(entry: MemoryEntry) -> list[str]:
+    source = redact_metadata(entry.source_path).replace("`", "'").replace("\n", " ")
+    return [f"- **[{entry.source_kind}]** (score={entry.score:.2f}, source=`{source}`)", f"  {entry.content}"]
 
 
 def apply_skill_plan(plan: SkillPlan) -> None:
-    """Copy/write one skill into `<HERMES_HOME>/skills/prime-imports/<name>` preserving verbatim body."""
+    """Write one skill into `<HERMES_HOME>/skills/prime-imports/<name>`, exactly as previewed.
+
+    The skill is built in a temporary sibling directory and swapped in, so a failure or a source
+    that changed after the preview leaves the destination as it was.
+    """
     dest = plan.dest_dir
-    if plan.action == "update" and dest.exists():
-        # Stage in a temp sibling directory and swap cleanly.
-        parent = dest.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        backup_old = parent / f".tmp_old_{plan.name}_{int(time.time() * 1000)}"
-        staging = parent / f".tmp_new_{plan.name}_{int(time.time() * 1000)}"
+    parent = dest.parent
+    ensure_unlinked(dest, parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    if skill_tree_digest(dest) != plan.dest_digest or (not plan.dest_digest and dest.exists()):
+        raise StalePlanError(f"destination {dest} changed since the preview; run the command again")
+    work = Path(tempfile.mkdtemp(dir=parent, prefix=".tmp_import_"))
+    staging, previous = work / "new", work / "old"
+    try:
+        staging.mkdir()
+        for item in plan.staged_files:
+            atomic_write(staging / item.path, item.read(), root=staging, mode=item.mode)
+        if dest.exists():
+            os.replace(dest, previous)
         try:
-            _write_skill_dir(staging, plan)
-            os.replace(dest, backup_old)
             os.replace(staging, dest)
-            shutil.rmtree(backup_old, ignore_errors=True)
         except BaseException:
-            if backup_old.exists() and not dest.exists():
-                os.replace(backup_old, dest)
-            shutil.rmtree(staging, ignore_errors=True)
+            if previous.exists():
+                os.replace(previous, dest)
             raise
-    else:
-        _write_skill_dir(dest, plan)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
-def _write_skill_dir(target_dir: Path, plan: SkillPlan) -> None:
-    target_dir.mkdir(parents=True, exist_ok=True)
-    atomic_write_text(target_dir / "SKILL.md", plan.raw_content)
-    if plan.source_dir is None:
-        return
-    for src_file in plan.supporting_files:
-        if is_credential_file(src_file):
+def create_backup(hermes_home: Path, data_dir: Path) -> tuple[Optional[Path], list[str]]:
+    """Snapshot the files the importer may replace. Returns ``(archive, names left out)``.
+
+    Links and credential files are left out unopened; the importer never replaces a skill that
+    holds one, so a restore does not need them.
+    """
+    candidates = [hermes_home / name for name in sorted(BACKUP_MEMORY_MEMBERS)]
+    for dirpath, dirnames, filenames in os.walk(hermes_home / "skills" / "prime-imports", followlinks=False):
+        dirnames.sort()
+        candidates.extend(Path(dirpath) / name for name in sorted(filenames))
+        candidates.extend(p for p in (Path(dirpath) / d for d in dirnames) if p.is_symlink())
+
+    members: list[tuple[str, bytes, os.stat_result]] = []
+    skipped: list[str] = []
+    for path in candidates:
+        name = path.relative_to(hermes_home).as_posix()
+        try:
+            st = os.lstat(path)
+            validate_backup_member(name)
+            members.append((name, read_regular_bytes(path, hermes_home), st))
+        except FileNotFoundError:
             continue
-        rel = safe_relative_path(src_file, plan.source_dir)
-        if rel is None:
-            continue
-        dst_file = target_dir / rel
-        if not is_within_root(dst_file, target_dir, follow_symlinks=False):
-            continue
-        dst_file.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_file, dst_file)
+        except UnsafePathError:
+            skipped.append(name)
+    if not members:
+        return None, skipped
 
+    handle, archive_path = _create_private_file(data_dir, "backups", "pre-prime-import", ".tar.gz")
+    now = int(time.time())
+    marker = {
+        "version": 2,
+        "created_at": time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)),
+        "file_count": len(members),
+        "files": {name: hashlib.sha256(data).hexdigest() for name, data, _st in members},
+    }
 
-def create_backup(hermes_home: Path, data_dir: Path) -> Optional[Path]:
-    """Create a `.tar.gz` restore-point snapshot of memories and `skills/prime-imports` before apply."""
-    targets = [
-        hermes_home / "memories",
-        hermes_home / "skills" / "prime-imports",
-    ]
-    files_to_pack: list[tuple[Path, str]] = []
-    for target in targets:
-        if not target.exists():
-            continue
-        for item in sorted(target.rglob("*")):
-            if item.is_file() and not is_credential_file(item) and is_within_root(item, hermes_home):
-                rel = item.relative_to(hermes_home).as_posix()
-                files_to_pack.append((item, rel))
-    if not files_to_pack:
-        return None
+    def add(tar: tarfile.TarFile, name: str, data: bytes, mode: int, mtime: int) -> None:
+        # A fresh TarInfo keeps the account name and ids out of the archive.
+        info = tarfile.TarInfo(name)
+        info.size, info.mode, info.mtime = len(data), mode, mtime
+        tar.addfile(info, io.BytesIO(data))
 
-    backups_dir = data_dir / "backups"
-    backups_dir.mkdir(parents=True, exist_ok=True)
-    ts = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    archive_path = _unique_timestamped_path(backups_dir, "pre-prime-import", ".tar.gz")
-    with tarfile.open(archive_path, "w:gz") as tar:
-        for src, arcname in files_to_pack:
-            tar.add(src, arcname=arcname, recursive=False)
-        # Include a small metadata marker inside the archive.
-        meta_bytes = json.dumps({"created_at": ts, "file_count": len(files_to_pack)}, indent=2).encode("utf-8")
-        info = tarfile.TarInfo(name=".prime-importer-backup.json")
-        info.size = len(meta_bytes)
-        info.mtime = int(time.time())
-        tar.addfile(info, io.BytesIO(meta_bytes))
-    return archive_path
+    try:
+        with handle, tarfile.open(fileobj=handle, mode="w:gz") as tar:
+            for name, data, st in members:
+                add(tar, name, data, stat.S_IMODE(st.st_mode) & 0o755, int(st.st_mtime))
+            add(tar, BACKUP_MARKER, json.dumps(marker, indent=2).encode("utf-8"), 0o600, now)
+    except BaseException:
+        archive_path.unlink(missing_ok=True)
+        raise
+    return archive_path, skipped
 
 
 def list_backups(data_dir: Path) -> list[Path]:
     backups_dir = data_dir / "backups"
     if not backups_dir.is_dir():
         return []
-    return sorted(backups_dir.glob("pre-prime-import-*.tar.gz"), reverse=True)
+    return sorted(
+        (p for p in backups_dir.glob("pre-prime-import-*.tar.gz") if unsafe_reason(p, data_dir) is None),
+        reverse=True,
+    )
+
+
+@dataclass
+class RestoreItem:
+    name: str
+    destination: Path
+    data: bytes
+    mode: int
+    action: str  # create | replace | unchanged
+    current: bytes = b""
+
+
+@dataclass
+class RestorePlan:
+    archive: Path
+    items: list[RestoreItem] = field(default_factory=list)
+    ignored: list[str] = field(default_factory=list)
+
+    def to_dict(self, *, applied: bool) -> dict[str, Any]:
+        return redact_metadata({
+            "archive": str(self.archive),
+            "applied": applied,
+            "files": [{"path": i.name, "action": i.action, "size": len(i.data)} for i in self.items],
+            "ignored": list(self.ignored),
+            "restored": [str(i.destination) for i in self.items if i.action != "unchanged"] if applied else [],
+        })
+
+
+def _is_legacy_memory_extra(name: str) -> bool:
+    """Version 0.1.0 backed up everything in memories/, such as Hermes's own MEMORY.md.lock."""
+    parts = name.split("/")
+    return len(parts) == 2 and parts[0] == "memories" and parts[1] not in ("", ".", "..")
+
+
+def plan_restore(archive_path: Path, hermes_home: Path) -> RestorePlan:
+    """Validate a whole backup and compare it with the profile. Writes nothing.
+
+    One member that `create_backup` could not have written refuses the entire archive.
+    """
+    plan = RestorePlan(archive=archive_path)
+    contents: dict[str, tuple[bytes, int]] = {}
+    marker: Any = None
+    try:
+        with open_regular(archive_path) as handle, tarfile.open(fileobj=handle, mode="r:gz") as tar:
+            for member in tar:
+                name = member.name
+                if not member.isreg():
+                    raise UnsafePathError(f"backup holds a link or special file: {name!r}")
+                if name in contents or name in plan.ignored or (name == BACKUP_MARKER and marker is not None):
+                    raise UnsafePathError(f"backup lists a file twice: {name!r}")
+                extracted = tar.extractfile(member)
+                assert extracted is not None
+                if name == BACKUP_MARKER:
+                    marker = json.loads(extracted.read())
+                elif name not in BACKUP_MEMORY_MEMBERS and _is_legacy_memory_extra(name):
+                    plan.ignored.append(name)
+                else:
+                    validate_backup_member(name)
+                    contents[name] = (extracted.read(), member.mode & 0o755)
+    except UnsafePathError:
+        raise
+    except (tarfile.TarError, EOFError, zlib.error, ValueError) as exc:
+        raise UnsafePathError(f"not a readable prime-importer backup: {archive_path}") from exc
+    if not isinstance(marker, dict):
+        raise UnsafePathError(f"not a prime-importer backup (no {BACKUP_MARKER}): {archive_path}")
+    if "files" in marker and marker["files"] != {n: hashlib.sha256(d).hexdigest() for n, (d, _m) in contents.items()}:
+        raise UnsafePathError(f"backup content does not match its file list: {archive_path}")
+
+    for name, (data, mode) in sorted(contents.items()):
+        dest = hermes_home.joinpath(*validate_backup_member(name))
+        try:
+            current = read_regular_bytes(dest, hermes_home)
+            action = "unchanged" if current == data else "replace"
+        except FileNotFoundError:
+            current, action = b"", "create"
+        plan.items.append(RestoreItem(name, dest, data, mode, action, current))
+    return plan
+
+
+def apply_restore(plan: RestorePlan, hermes_home: Path) -> list[str]:
+    changed = [item for item in plan.items if item.action != "unchanged"]
+    for item in changed:
+        ensure_unlinked(item.destination, hermes_home)
+    for item in changed:
+        atomic_write(item.destination, item.data, root=hermes_home, mode=item.mode)
+    return [str(item.destination) for item in changed]
 
 
 def restore_backup(archive_path: Path, hermes_home: Path) -> list[str]:
-    """Safely restore a `.tar.gz` backup created by `create_backup` into *hermes_home*."""
-    if not archive_path.is_file():
-        raise FileNotFoundError(f"Backup archive not found: {archive_path}")
-    restored: list[str] = []
-    with tarfile.open(archive_path, "r:gz") as tar:
-        members = tar.getmembers()
-        validated: list[tuple[tarfile.TarInfo, Path]] = []
-        for member in members:
-            if member.name == ".prime-importer-backup.json":
-                continue
-            if member.issym() or member.islnk():
-                raise ValueError(f"Refusing symlink/hardlink in backup archive: {member.name!r}")
-            if not member.isfile():
-                continue
-            dest = validate_tar_member_path(member.name, hermes_home)
-            validated.append((member, dest))
-
-        for member, dest in validated:
-            extracted = tar.extractfile(member)
-            if extracted is None:
-                continue
-            data = extracted.read()
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".tmp_restore_")
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(data)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, dest)
-            except BaseException:
-                Path(tmp_name).unlink(missing_ok=True)
-                raise
-            restored.append(str(dest))
-    return restored
+    """Validate and restore a backup created by `create_backup` into *hermes_home*."""
+    return apply_restore(plan_restore(archive_path, hermes_home), hermes_home)
 
 
 # ─── Incremental digest sync manifest (plugin_data_dir/import-sync.json) ──────
@@ -355,10 +463,8 @@ def sync_manifest_path(data_dir: Path) -> Path:
 
 def load_sync_manifest(data_dir: Path) -> dict[str, Any]:
     path = sync_manifest_path(data_dir)
-    if not path.is_file():
-        return {"version": 1, "sources": {}}
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+        data = json.loads(read_regular_text(path, data_dir))
     except (OSError, ValueError):
         return {"version": 1, "sources": {}}
     if not isinstance(data, dict) or not isinstance(data.get("sources"), dict):
@@ -367,10 +473,8 @@ def load_sync_manifest(data_dir: Path) -> dict[str, Any]:
 
 
 def save_sync_manifest(data_dir: Path, manifest: dict[str, Any]) -> None:
-    atomic_write_text(
-        sync_manifest_path(data_dir),
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-    )
+    payload = json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    atomic_write(sync_manifest_path(data_dir), payload.encode("utf-8"), root=data_dir, mode=0o600)
 
 
 def source_sync_key(agent_dir: Optional[Path], project_roots: Sequence[Path]) -> str:
@@ -390,7 +494,7 @@ def compute_discovery_digest(discovery: DiscoveryResult) -> str:
     for _scope, sdir in discovery.skill_dirs:
         if sdir.is_dir():
             for p in sorted(sdir.rglob("*")):
-                if p.is_file() and not is_credential_file(p) and is_within_root(p, sdir):
+                if unsafe_reason(p, sdir) is None and p.is_file():
                     files.append(p)
     files.extend(discovery.global_harness_files)
     files.extend(discovery.global_refinement_logs)
@@ -404,15 +508,14 @@ def compute_discovery_digest(discovery: DiscoveryResult) -> str:
     seen: set[Path] = set()
     h = hashlib.sha256()
     for p in sorted(files):
-        resolved = p.resolve(strict=False)
-        if resolved in seen or is_credential_file(resolved):
+        if p in seen:
             continue
-        seen.add(resolved)
+        seen.add(p)
         try:
-            content_hash = hashlib.sha256(resolved.read_bytes()).hexdigest()
-        except OSError:
+            content_hash = hashlib.sha256(read_regular_bytes(p)).hexdigest()
+        except (OSError, ValueError):
             content_hash = "unreadable"
-        h.update(f"{resolved}\0{content_hash}\0".encode("utf-8", "replace"))
+        h.update(f"{p}\0{content_hash}\0".encode("utf-8", "replace"))
     return h.hexdigest()
 
 

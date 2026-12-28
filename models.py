@@ -2,9 +2,41 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+from .security import read_regular_bytes, redact_metadata
+
+
+class StalePlanError(ValueError):
+    """Something changed after it was previewed, so the approved plan no longer describes it."""
+
+
+@dataclass(frozen=True)
+class StagedFile:
+    """One file of a planned skill, pinned by hash so only previewed content can be applied."""
+
+    path: str  # POSIX path relative to the skill directory
+    sha256: str
+    size: int
+    mode: int = 0o644
+    source: Optional[Path] = None
+    content: Optional[bytes] = None
+
+    @classmethod
+    def from_bytes(cls, path: str, data: bytes, **kwargs: Any) -> "StagedFile":
+        return cls(path=path, sha256=hashlib.sha256(data).hexdigest(), size=len(data), **kwargs)
+
+    def read(self) -> bytes:
+        if self.content is not None:
+            return self.content
+        assert self.source is not None
+        data = read_regular_bytes(self.source)
+        if hashlib.sha256(data).hexdigest() != self.sha256:
+            raise StalePlanError(f"{self.path} changed since the preview; run the command again")
+        return data
 
 
 @dataclass
@@ -35,8 +67,12 @@ class SkillPlan:
     frontmatter_warnings: list[str] = field(default_factory=list)
     raw_content: str = ""
     body: str = ""
-    supporting_files: list[Path] = field(default_factory=list)
+    staged_files: list[StagedFile] = field(default_factory=list)
     digest: str = ""
+    dest_digest: str = ""  # destination content at preview time ("" when it did not exist)
+    changes: list[dict[str, Any]] = field(default_factory=list)  # {path, change, size}
+    diff: str = ""
+    secret_like_values: int = 0
     action: str = "create"  # create | update | skip | conflict | block
     status: str = "pending"  # pending | imported | skipped | conflict | blocked | error
     reason: str = ""
@@ -56,6 +92,9 @@ class SkillPlan:
             "status": self.status,
             "reason": self.reason,
             "digest": self.digest,
+            "files": list(self.changes),
+            "secret_like_values": self.secret_like_values,
+            **({"diff": self.diff} if self.diff else {}),
         }
 
 
@@ -114,6 +153,7 @@ class MemoryMergePlan:
     destination: Path
     cap: int
     warning_threshold: int
+    existing_entries: list[str] = field(default_factory=list)
     existing_count: int = 0
     existing_chars: int = 0
     added_entries: list[MemoryEntry] = field(default_factory=list)
@@ -136,6 +176,7 @@ class MemoryMergePlan:
             "added_entries": [e.to_dict() for e in self.added_entries],
             "duplicate_count": self.duplicate_count,
             "overflow_count": len(self.overflow_entries),
+            "overflow_entries": [e.to_dict() for e in self.overflow_entries],
             "final_chars": self.final_chars,
             "usage_ratio": round(self.usage_ratio, 4),
             "near_cap_warning": self.near_cap_warning,
@@ -161,6 +202,7 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     redacted_count: int = 0
     excluded_secret_files: list[str] = field(default_factory=list)
+    rejected_paths: list[dict[str, str]] = field(default_factory=list)  # {path, reason}
     backup_path: Optional[str] = None
     archive_paths: list[str] = field(default_factory=list)
     session_stats: dict[str, int] = field(default_factory=dict)
@@ -189,12 +231,14 @@ class Report:
             "conflicts": len(self.conflicts),
             "warnings": len(self.warnings),
             "redacted_secrets": self.redacted_count,
+            "rejected_paths": len(self.rejected_paths),
         }
         return self.summary
 
     def to_dict(self) -> dict[str, Any]:
+        """Return the report for output, with secrets and the home directory redacted throughout."""
         self.compute_summary()
-        return {
+        return redact_metadata({
             "source_root": self.source_root,
             "project_roots": list(self.project_roots),
             "target_root": self.target_root,
@@ -210,8 +254,9 @@ class Report:
             "warnings": list(self.warnings),
             "redacted_count": self.redacted_count,
             "excluded_secret_files": list(self.excluded_secret_files),
+            "rejected_paths": list(self.rejected_paths),
             "backup_path": self.backup_path,
             "archive_paths": list(self.archive_paths),
             "session_stats": dict(self.session_stats),
             "harness_stats": dict(self.harness_stats),
-        }
+        })
